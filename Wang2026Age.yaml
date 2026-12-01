@@ -1,0 +1,82 @@
+# CAPPIBARAS template
+
+likelihood:
+  Wang2026Age:
+    class: SOLikelihoods.SOLikelihood
+
+    Measurement:
+      name: Wang2026Age
+      # Resolved relative to the directory from which submit is invoked.
+      profile_file: &age_npz /Users/jerrywang/Documents/Battaglia_research/Project_stellar_age/No_radio_15/run_output_CIB/stellar_age_cap_results.npz
+      mass_bin: 0
+      age_weight: lightW
+      population: young
+
+    TargetData:
+      name: Wang2026Age
+      profile_file: *age_npz
+      catalog_file: /Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/sdss_firefly-26.fits
+      mass_bin: 0
+      age_weight: lightW
+      population: young
+
+      zNum: 10
+      logMhNum: 20
+
+shared:
+  Cosmology:
+    name: pyccl
+    h: 0.70
+    Omega_m: 0.25
+    Omega_b: 0.044
+    sigma8: 0.80
+    n_s: 0.96
+    T_CMB: 2.725
+    XH: 0.76
+
+  HaloModel:
+    name: pyccl
+    MassDef: 200c
+    MassFunc: Tinker08
+    HaloBias: Tinker10
+    Concentration: Bhattacharya13
+
+  MapData:
+    name: Wang2026Age
+    # Verify this beam/transfer function against the actual deprojected map.
+    # The inherited ACTDR6 MapData uses the containing directory.
+    beam_file: /Users/jerrywang/Documents/Battaglia_research/Project1/Data/ACTDR6/ilc_beam.txt
+
+  Projection:
+    name: Popik2026
+
+  BeamConvolution:
+    name: Popik2026
+
+  CAP:
+    name: Wang2026Age
+    inner_radius_arcmin: 0
+
+  Pressure:
+    name: Popik2026
+    twohalofix: fixed   #vary
+
+params:
+  P0:
+    latex: "P_0"
+    prior: {min: 0.0, max: 60.0}
+    proposal: 0.25
+
+  beta_P:
+    latex: "\\beta_P"
+    prior: {min: 0.0, max: 10.0}
+    proposal: 0.15
+
+  A_2h_P:
+    latex: "A_{2h,P}"
+    prior: {min: 0.0, max: 60.0}
+    proposal: 0.25
+
+sampler:
+  mcmc:
+    Rminus1_stop: 0.001
