@@ -35,23 +35,29 @@ plt.rcParams.update({
 # Configuration
 
 FIREFLY_PATH = '/Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/sdss_firefly-26.fits'
-TSZ_MAP_PATH = '/Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/act-planck_dr6.02_nilc_ComptonY_deproj_cib_cibdBeta_1.2_24.0.fits'      #act-planck_dr6.02_nilc_ComptonY_deproj_cib_1.2_24.0.fits'
+TSZ_MAP_PATH = '/Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/act-planck_dr6.02_nilc_ComptonY_deproj_cib_cibdBeta_1.2_24.0.fits'
 FIRST_PATH = '/Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/first_14dec17.fits'
 
 FIREFLY_CLASS_FIELD = 'CLASS'
 FIREFLY_GALAXY_CLASS = 'GALAXY'
 
+#MASS_BINS = [(11.0, 12.0)]
 MASS_BINS = [(11.0, 11.4), (11.4, 11.7), (11.7, 12.0)]
+
+USE_MASS_WEIGHTING = True
+MASS_WEIGHT_N_BINS = 20
 
 USE_REDSHIFT_CUT = True
 Z_MIN = 0.2
 Z_MAX = 0.6
 
+USE_EBV_CUT = True
+EBV_MAX = 0.1
+EBV_FIELD = 'Chabrier_MILES_spm_EBV'
+
 EXCLUDE_RADIO = True
 FIRST_MATCH_ARCSEC = 60.0
-SAFETY = 1
 
-USE_MAP_CUT = True
 STAMP_RADIUS_ARCMIN = 15.0
 
 AGE_LIGHT_FIELD = 'Chabrier_MILES_age_lightW'
@@ -62,14 +68,20 @@ AGE_MASS_FIELD = 'Chabrier_MILES_age_massW'
 # and set the appropriate encoding explicitly: 'yr', 'Gyr', 'log_yr', 'log_Gyr'.
 AGE_INPUT_UNIT = 'auto'
 # CAP settings: same full circular ring-ring estimator as original script.
-CAP_N_AP = 6
-CAP_RADII_ARCMIN = np.linspace(1.0, 6.0, CAP_N_AP)
+CAP_N_AP = 8
+CAP_RADII_ARCMIN = np.linspace(1.0, 8.0, CAP_N_AP)
 CAP_INNER_CUT_ARCMIN = 0.0
 N_BOOT = 10000
 SEED = 42
 
-CACHE_DIR = './age_stack_cache'
-SUMMARY_DIR = './run_output'
+CACHE_DIR = './age_stack_cache_moment'
+SUMMARY_DIR = './run_output_moment_3bin'
+
+
+if USE_MASS_WEIGHTING:
+    SUMMARY_DIR += '_mass_weighted'
+if USE_EBV_CUT:
+    SUMMARY_DIR += f'_ebv_max_{EBV_MAX:g}'
 SAVEFIG_DPI = 220
 EXTRACTION_BATCH_LOG_EVERY = 2000
 STACK_BATCH_SIZE = 128
@@ -108,6 +120,7 @@ def load_firefly(filepath):
         z = data['Z'].astype(np.float64)
         age_light = data[AGE_LIGHT_FIELD].astype(np.float64)
         age_mass = data[AGE_MASS_FIELD].astype(np.float64)
+        ebv = data[EBV_FIELD].astype(np.float64) if USE_EBV_CUT else None
         age_units = (hdu[1].columns[AGE_LIGHT_FIELD].unit,
                      hdu[1].columns[AGE_MASS_FIELD].unit)
 
@@ -115,7 +128,7 @@ def load_firefly(filepath):
         logm = np.log10(mstar)
 
     print(f'Firefly rows read: {len(ra):,}')
-    return ra, dec, logm, z, is_galaxy, age_light, age_mass, age_units
+    return ra, dec, logm, z, is_galaxy, age_light, age_mass, age_units, ebv
 
 
 def full_stamp_inside_map(ra_deg, dec_deg, emap, radius_arcmin):
@@ -133,7 +146,7 @@ def full_stamp_inside_map(ra_deg, dec_deg, emap, radius_arcmin):
     return keep
 
 
-def crossmatch_to_first(ra, dec, first_path, match_arcsec, safety=1):
+def crossmatch_to_first(ra, dec, first_path, match_arcsec):
     """Preserve the original FIRST matching and galaxy-class selection."""
     with fits.open(first_path, memmap=True) as hdu:
         f = hdu[1].data
@@ -149,7 +162,7 @@ def crossmatch_to_first(ra, dec, first_path, match_arcsec, safety=1):
     pos2 = np.deg2rad(np.column_stack([ra_first, dec_first]))
     tree1 = spatial.KDTree(pos1)
     tree2 = spatial.KDTree(pos2)
-    groups = tree1.query_ball_tree(tree2, tol * safety)
+    groups = tree1.query_ball_tree(tree2, tol)
     has_radio = np.zeros(len(ra), dtype=bool)
     for gi, group in enumerate(groups):
         if len(group) == 0:
@@ -165,7 +178,7 @@ def print_selection(label, mask, logm):
     print(f'{label:35s} {mask.sum():>10,}' + ''.join(f'{n:>13,}' for n in counts))
 
 
-def build_selection(ra, dec, logm, z, is_galaxy, comptony):
+def build_selection(ra, dec, logm, z, is_galaxy, comptony, ebv=None):
     print(f'\n{"Selection":35s} {"Total":>10s}' + ''.join(
         f'{f"({lo:.1f},{hi:.1f}]":>13s}' for lo, hi in MASS_BINS))
     mask = is_galaxy.copy()
@@ -181,14 +194,18 @@ def build_selection(ra, dec, logm, z, is_galaxy, comptony):
         mask &= (z >= Z_MIN) & (z <= Z_MAX)
         print_selection('Redshift cut', mask, logm)
 
+    if USE_EBV_CUT:
+        mask &= np.isfinite(ebv) & (ebv >= 0.0) & (ebv <= EBV_MAX)
+        print_selection(f'EBV cut (0 <= EBV <= {EBV_MAX:g})', mask, logm)
+
     if EXCLUDE_RADIO and np.any(mask):
         indices = np.flatnonzero(mask)
-        has_radio = crossmatch_to_first(ra[indices], dec[indices], FIRST_PATH,
-                                        FIRST_MATCH_ARCSEC, SAFETY)
+        has_radio = crossmatch_to_first(ra[indices], dec[indices],
+                                FIRST_PATH, FIRST_MATCH_ARCSEC)
         mask[indices[has_radio]] = False
         print_selection('FIRST radio exclusion', mask, logm)
 
-    if USE_MAP_CUT and np.any(mask):
+    if np.any(mask):
         indices = np.flatnonzero(mask)
         inside = full_stamp_inside_map(ra[indices], dec[indices], comptony,
                                        STAMP_RADIUS_ARCMIN)
@@ -294,71 +311,175 @@ def extract_stamp(comptony, ra, dec):
     return values, pixscale
 
 
-def cache_path_for(fits_idx):
-    """Keep different selections/configurations separate, without deleting old caches."""
+def source_fingerprint(path):
+    """Full SHA-256 plus legacy stat identity; detect changes during hashing."""
+    path = os.path.realpath(path)
+    before = os.stat(path)
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for block in iter(lambda: f.read(8 * 1024 * 1024), b''):
+            digest.update(block)
+    after = os.stat(path)
+    if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise RuntimeError(f'Source changed while hashing: {path}')
+    return path, [after.st_size, after.st_mtime_ns], digest.hexdigest()
+
+
+def cache_path_for(fits_idx=None):
+    """Selection and FIRST catalog do not affect the extracted map pixels."""
     sources = {}
-    for path in [FIREFLY_PATH, TSZ_MAP_PATH] + ([FIRST_PATH] if EXCLUDE_RADIO else []):
-        stat = os.stat(path)
-        sources[os.path.realpath(path)] = [stat.st_size, stat.st_mtime_ns]
-    config = {
-        'version': 'age_unoriented_v1', 'sources': sources,
-        'radius_arcmin': STAMP_RADIUS_ARCMIN,
-        'cap_radii_arcmin': CAP_RADII_ARCMIN.tolist(),
-        'cap_inner_cut_arcmin': CAP_INNER_CUT_ARCMIN,
-        'row_hash': hashlib.sha256(np.asarray(fits_idx, dtype='<i8').tobytes()).hexdigest(),
-    }
+    legacy_sources = {}
+    for path in (FIREFLY_PATH, TSZ_MAP_PATH):
+        name, stat, digest = source_fingerprint(path)
+        sources[name] = digest
+        legacy_sources[name] = stat
+    config = {'version': 'age_stamps_only_v4', 'sources': sources,
+              'radius_arcmin': STAMP_RADIUS_ARCMIN}
     config_json = json.dumps(config, sort_keys=True)
     key = hashlib.sha256(config_json.encode()).hexdigest()[:16]
     os.makedirs(CACHE_DIR, exist_ok=True)
-    return os.path.join(CACHE_DIR, f'stamps_{key}.h5'), config_json
+    return os.path.join(CACHE_DIR, f'stamp_only_{key}.h5'), config_json, legacy_sources
+
+
+def append_rows(h5f, ids):
+    """Append stable row IDs; all existing row offsets remain unchanged."""
+    n = len(h5f['fits_idx'])
+    end = n + len(ids)
+    if end == n:
+        return
+    for name in ('status', 'fits_idx', 'stamps'):
+        if name in h5f:
+            h5f[name].resize(end, axis=0)
+    h5f['fits_idx'][n:end] = ids
+    h5f['status'][n:end] = 0
+    h5f.flush()
+
+
+def stamp_geometry(h5f, shape, scale):
+    scale = np.asarray(scale)
+    if 'stamps' not in h5f:
+        h5f.attrs['pixscale_arcmin'] = scale
+        h5f.create_dataset('stamps', shape=(len(h5f['fits_idx']), *shape),
+                           maxshape=(None, *shape), dtype='f8',
+                           chunks=(1, *shape), compression='gzip', compression_opts=4)
+    elif (h5f['stamps'].shape[1:] != tuple(shape)
+          or not np.allclose(scale, h5f.attrs['pixscale_arcmin'], rtol=1e-6, atol=0)):
+        raise ValueError('Thumbnail geometry differs from cache geometry')
+
+
+def migrate_legacy_caches(h5f, legacy_sources):
+    """Copy compatible old stamps only; never modify old files.
+
+    Old caches identify sources by path, size and mtime, not content hash.
+    Require both map and FIREFLY identities; FIRST affects selection only.
+    """
+    lookup = {int(fid): i for i, fid in enumerate(h5f['fits_idx'][:])}
+    imported = h5f.require_group('legacy_imports')
+    for filename in sorted(os.listdir(CACHE_DIR)):
+        if not (filename.startswith(('stamps_', 'expandable_')) and filename.endswith('.h5')):
+            continue
+        path = os.path.join(CACHE_DIR, filename)
+        stat = os.stat(path)
+        token = hashlib.sha256(f'{filename}:{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()
+        if token in imported.attrs:
+            continue
+        try:
+            old = h5py.File(path, 'r')
+        except OSError as exc:
+            print(f'  Skipping unreadable legacy cache {path}: {exc}')
+            continue
+        with old:
+            try:
+                cfg = json.loads(old.attrs['config_json'])
+                version = cfg.get('version')
+                if cfg.get('radius_arcmin') != STAMP_RADIUS_ARCMIN:
+                    continue
+                if version == 'age_expandable_stamps_v3':
+                    if cfg.get('sources') != json.loads(h5f.attrs['config_json'])['sources']:
+                        continue
+                elif version in ('age_unoriented_v1', 'age_unoriented_stamps_v2'):
+                    if any(cfg.get('sources', {}).get(k) != v for k, v in legacy_sources.items()):
+                        continue
+                else:
+                    continue
+                ids = old['fits_idx'][:]
+                status = old['status'][:]
+                if (ids.ndim != 1 or len(np.unique(ids)) != len(ids)
+                    or status.shape != ids.shape or not np.all(np.isin(status, [0, 1, 2]))):
+                    continue
+                if version != 'age_expandable_stamps_v3' and cfg.get('row_hash') != hashlib.sha256(np.asarray(ids, dtype='<i8').tobytes()).hexdigest():
+                    continue
+                if np.any(status == 1):
+                    if old['stamps'].shape[0] != len(ids):
+                        continue
+                    scale = np.asarray(old.attrs['pixscale_arcmin'])
+                    if scale.shape != (2,) or not np.all(np.isfinite(scale)) or np.any(scale <= 0):
+                        continue
+                    stamp_geometry(h5f, old['stamps'].shape[1:], scale)
+            except (KeyError, ValueError, TypeError, OSError) as exc:
+                print(f'  Skipping incompatible legacy cache {path}: {exc}')
+                continue
+            new_ids = [int(fid) for fid in ids if int(fid) not in lookup]
+            n = len(lookup)
+            append_rows(h5f, new_ids)
+            lookup.update({fid: n + i for i, fid in enumerate(new_ids)})
+            dest = np.array([lookup[int(fid)] for fid in ids], dtype=np.int64)
+            current = h5f['status'][:][dest]
+            # Valid data wins over a rejected or pending extraction.
+            copy = np.flatnonzero((status == 1) & (current != 1))
+            for i in copy:
+                h5f['stamps'][dest[i]] = old['stamps'][i]
+                h5f['status'][dest[i]] = 1
+            for i in np.flatnonzero((status == 2) & (current == 0)):
+                h5f['status'][dest[i]] = 2
+            h5f.flush()
+            imported.attrs[token] = True
+            h5f.flush()
+            print(f'  Migrated {filename}: {len(copy):,} stamps')
 
 
 def extract_to_cache(comptony, ra, dec, fits_idx):
-    """Cache valid thumbnail and its six CAP measurements once per catalog row."""
-    path, config_json = cache_path_for(fits_idx)
-    n = len(fits_idx)
+    """Extract only selected, previously unattempted galaxies."""
+    path, config_json, legacy_sources = cache_path_for()
     with h5py.File(path, 'a') as h5f:
         if 'fits_idx' not in h5f:
             h5f.attrs['config_json'] = config_json
-            h5f.create_dataset('fits_idx', data=fits_idx)
-        if h5f.attrs['config_json'] != config_json or not np.array_equal(h5f['fits_idx'][:], fits_idx):
-            raise ValueError(f'Cache mismatch: {path}')
-        if 'status' not in h5f:
-            # 0 = pending, 1 = valid, 2 = rejected.
-            h5f.create_dataset('status', shape=(n,), dtype='u1', fillvalue=0)
-        status = h5f['status'][:]
-        pending = np.flatnonzero(status == 0)
-        print(f'Cache: {path}\n  Pending extractions: {len(pending):,} / {n:,}')
-        weights = None
-        if 'stamps' in h5f:
-            shape = h5f['stamps'].shape[1:]
-            pixscale = np.asarray(h5f.attrs['pixscale_arcmin'])
-            weights = make_cap_weights(shape, pixscale)
+            h5f.create_dataset('fits_idx', shape=(0,), maxshape=(None,), dtype='i8')
+            h5f.create_dataset('status', shape=(0,), maxshape=(None,), dtype='u1', fillvalue=0)
+        if h5f.attrs['config_json'] != config_json:
+            raise ValueError(f'Cache configuration mismatch: {path}')
+        migrate_legacy_caches(h5f, legacy_sources)
+        lookup = {int(fid): i for i, fid in enumerate(h5f['fits_idx'][:])}
+        new_ids = [int(fid) for fid in fits_idx if int(fid) not in lookup]
+        n = len(lookup)
+        append_rows(h5f, new_ids)
+        lookup.update({fid: n + i for i, fid in enumerate(new_ids)})
+        rows = np.array([lookup[int(fid)] for fid in fits_idx], dtype=np.int64)
+        pending = np.flatnonzero(h5f['status'][:][rows] == 0)
+        print(f'Stamp cache: {path}\n  Pending extractions: {len(pending):,} / {len(rows):,}')
         t0 = time.time()
         for j, i in enumerate(pending, start=1):
             stamp, scale = extract_stamp(comptony, ra[i], dec[i])
+            row = rows[i]
             if stamp is None:
-                h5f['status'][i] = 2
-                continue
-            if weights is None:
-                shape, pixscale = stamp.shape, scale
-                weights = make_cap_weights(shape, pixscale)
-                h5f.attrs['pixscale_arcmin'] = pixscale
-                h5f.create_dataset('stamps', shape=(n, *shape), dtype='f8',
-                                    chunks=(1, *shape), compression='gzip', compression_opts=4)
-                h5f.create_dataset('cap', shape=(n, CAP_N_AP), dtype='f8')
-            if stamp.shape != shape or not np.allclose(scale, pixscale, rtol=1e-6, atol=0):
-                raise ValueError('Thumbnail geometry differs from cache geometry')
-            h5f['stamps'][i] = stamp
-            h5f['cap'][i] = weights @ stamp.ravel()
-            h5f['status'][i] = 1
+                h5f['status'][row] = 2
+            else:
+                stamp_geometry(h5f, stamp.shape, scale)
+                h5f['stamps'][row] = stamp
+                h5f['status'][row] = 1
             if j % EXTRACTION_BATCH_LOG_EVERY == 0:
                 h5f.flush()
                 print(f'  Extracted {j:,}/{len(pending):,} in {time.time()-t0:.1f} s')
         h5f.flush()
-        status = h5f['status'][:]
-        print(f'  Valid stamps: {(status == 1).sum():,}; rejected: {(status == 2).sum():,}')
-    return path
+        status = h5f['status'][:][rows]
+        print(f'  Valid selected stamps: {(status == 1).sum():,}; rejected: {(status == 2).sum():,}')
+    return path, rows
+
+
+def read_rows(dataset, rows):
+    """HDF5 requires sorted indices; restore original catalog order."""
+    order = np.argsort(rows)
+    return dataset[rows[order]][np.argsort(order)]
 
 
 def split_by_age(age, candidate_mask, fits_idx):
@@ -374,35 +495,87 @@ def split_by_age(age, candidate_mask, fits_idx):
     return np.sort(young), np.sort(old), median, middle
 
 
-def mean_profile_and_covariance(profiles, rng):
-    """Galaxy-level bootstrap: resample entire six-aperture vectors together."""
+def mass_weights(logm, mass_edges):
+    """Assign equal total weight to each mass sub-bin in one age population."""
+    # Same (lower, upper] convention as the main stellar mass bins.
+    subbins = np.searchsorted(mass_edges, logm, side='left') - 1
+    n_bins = len(mass_edges) - 1
+    if np.any(~np.isfinite(logm)) or np.any((subbins < 0) | (subbins >= n_bins)):
+        raise ValueError('Galaxy outside the stellar mass weighting range')
+    counts = np.bincount(subbins, minlength=n_bins)
+    if USE_MASS_WEIGHTING:
+        if np.any(counts == 0):
+            raise ValueError(f'Empty mass sub-bins: {np.flatnonzero(counts == 0) + 1}; '
+                             'cannot give every sub-bin equal weight')
+        if np.any(counts == 1):
+            print('  Warning: singleton mass sub-bin(s); bootstrap cannot estimate '
+                  'within-bin variance there.')
+        weights = 1.0 / (n_bins * counts[subbins])
+    else:
+        weights = np.full(len(logm), 1.0 / len(logm))
+    return weights, subbins, counts
+
+
+def mean_profile_and_covariance(profiles, rng, weights, subbins):
+    """Bootstrap complete CAP vectors; keep mass sub-bin fractions fixed if weighted."""
     n, n_ap = profiles.shape
-    mean = profiles.mean(axis=0)
+    if USE_MASS_WEIGHTING:
+        mean = weights @ profiles
+    else:
+        mean = profiles.mean(axis=0)
     if n < 2:
         return mean, np.full(n_ap, np.nan), np.full((n_ap, n_ap), np.nan)
     boot = np.empty((N_BOOT, n_ap), dtype=np.float64)
-    for b in range(N_BOOT):
-        draw = rng.integers(0, n, size=n)
-        boot[b] = profiles[draw].mean(axis=0)
-    cov = np.cov(boot, rowvar=False, ddof=1)
+    if USE_MASS_WEIGHTING:
+        groups = [profiles[subbins == j] for j in range(MASS_WEIGHT_N_BINS)]
+        for b in range(N_BOOT):
+            total = np.zeros(n_ap, dtype=np.float64)
+            for group in groups:
+                draw = rng.integers(0, len(group), size=len(group))
+                total += group[draw].mean(axis=0)
+            boot[b] = total / MASS_WEIGHT_N_BINS
+    else:
+        for b in range(N_BOOT):
+            draw = rng.integers(0, n, size=n)
+            boot[b] = profiles[draw].mean(axis=0)
+    cov = np.atleast_2d(np.cov(boot, rowvar=False, ddof=1))
     return mean, np.sqrt(np.clip(np.diag(cov), 0, None)), cov
 
 
-def stack_from_cache(h5f, indices, rng):
+def stack_from_cache(h5f, cap_weights, indices, rng, logm, mass_edges, rows):
     if len(indices) == 0:
+        if USE_MASS_WEIGHTING:
+            raise ValueError('Empty age population: cannot mass-weight the stack')
         return None
+    masses = logm[indices]
+    weights, subbins, counts = mass_weights(masses, mass_edges)
     stack_sum = np.zeros(h5f['stamps'].shape[1:], dtype=np.float64)
+    profiles = np.empty((len(indices), CAP_N_AP), dtype=np.float64)
     for start in range(0, len(indices), STACK_BATCH_SIZE):
         batch = indices[start:start + STACK_BATCH_SIZE]
-        stack_sum += h5f['stamps'][batch].sum(axis=0, dtype=np.float64)
-    mean, std, cov = mean_profile_and_covariance(h5f['cap'][indices], rng)
-    return {'stack': stack_sum / len(indices), 'mean': mean, 'std': std,
-            'cov': cov, 'n': len(indices), 'fits_idx': h5f['fits_idx'][indices]}
+        stamps = read_rows(h5f['stamps'], rows[batch])
+        profiles[start:start + len(batch)] = stamps.reshape(len(batch), -1) @ cap_weights.T
+        if USE_MASS_WEIGHTING:
+            w = weights[start:start + len(batch)]
+            stack_sum += np.einsum('i,ijk->jk', w, stamps)
+        else:
+            stack_sum += stamps.sum(axis=0, dtype=np.float64)
+    if not USE_MASS_WEIGHTING:
+        stack_sum /= len(indices)
+    mean, std, cov = mean_profile_and_covariance(profiles, rng, weights, subbins)
+    n_eff = float(weights.sum()**2 / np.sum(weights**2))
+    return {'stack': stack_sum, 'mean': mean, 'std': std,
+            'cov': cov, 'n': len(indices), 'fits_idx': read_rows(h5f['fits_idx'], rows[indices]),
+            'weights': weights, 'log10_stellar_mass': masses,
+            'mass_edges': mass_edges, 'mass_counts': counts,
+            'mass_fractions': np.bincount(subbins, weights=weights, minlength=len(counts)),
+            'n_eff': n_eff}
 
 
-def analyze_samples(h5f, logm, ages):
-    fits_idx = h5f['fits_idx'][:]
-    valid = h5f['status'][:] == 1
+def analyze_samples(h5f, logm, ages, rows):
+    cap_weights = make_cap_weights(h5f['stamps'].shape[1:], h5f.attrs['pixscale_arcmin'])
+    fits_idx = read_rows(h5f['fits_idx'], rows)
+    valid = h5f['status'][:][rows] == 1
     print_selection('Valid stamps', valid, logm)
     results = {}
     rng = np.random.default_rng(SEED)
@@ -418,10 +591,13 @@ def analyze_samples(h5f, logm, ages):
                   f'N young={len(young):,}, N old={len(old):,}, '
                   f'median={median/1e9:.4g} Gyr, '
                   f'middle FITS row={fits_idx[middle] if middle is not None else "none"}')
+            mass_edges = np.linspace(lo, hi, MASS_WEIGHT_N_BINS + 1)
             for r, indices in enumerate([young, old]):
-                result = stack_from_cache(h5f, indices, rng)
+                result = stack_from_cache(h5f, cap_weights, indices, rng, logm, mass_edges, rows)
                 if result is not None:
                     result['median_age_yr'] = median
+                    print(f'  {AGE_GROUPS[r]}: N_eff={result["n_eff"]:,.1f}; '
+                          f'mass sub-bin counts={result["mass_counts"]}')
                 results[key][r][c] = result
     return results
 
@@ -431,14 +607,14 @@ def _no_data(ax):
 
 
 def plot_stack_maps(results, pixscale):
-    # One common symmetric color scale for all twelve maps, across both definitions.
+    # One common symmetric color scale for all maps, across both definitions.
     maxima = [np.max(np.abs(res['stack'])) for panels in results.values()
               for row in panels for res in row if res is not None]
     vmax = max(maxima + [1e-30]) * DISPLAY_Y_SCALE
     norm = TwoSlopeNorm(vmin=-vmax, vcenter=0, vmax=vmax)
     for key, label, _ in AGE_DEFS:
-        fig, axes = plt.subplots(2, len(MASS_BINS), figsize=(13, 8.5),
-                                 sharex=True, sharey=True, layout='constrained')
+        fig, axes = plt.subplots(2, len(MASS_BINS), figsize=(max(5.5, 13 * len(MASS_BINS) / 3), 8.5),
+                                 sharex=True, sharey=True, squeeze=False, layout='constrained')
         for r, group in enumerate(AGE_GROUPS):
             for c, (lo, hi) in enumerate(MASS_BINS):
                 ax = axes[r, c]
@@ -468,12 +644,12 @@ def plot_stack_maps(results, pixscale):
         sm = plt.cm.ScalarMappable(norm=norm, cmap='RdBu_r')
         fig.colorbar(sm, ax=axes, shrink=0.85, label=r'$y\ [10^{-6}]$')
         fig.suptitle(label + ' stellar age', fontsize=17)
-        _savefig(fig, f'summary_age_{key}_stack_2x3.pdf')
+        _savefig(fig, f'summary_age_{key}_stack_2x{len(MASS_BINS)}.pdf')
 
 
 def plot_cap_profiles(results):
-    fig, axes = plt.subplots(2, len(MASS_BINS), figsize=(19, 10),
-                             sharex=True, sharey=True, layout='constrained')
+    fig, axes = plt.subplots(2, len(MASS_BINS), figsize=(max(7, 19 * len(MASS_BINS) / 3), 10),
+                             sharex=True, sharey=True, squeeze=False, layout='constrained')
     for r, (key, label, color) in enumerate(AGE_DEFS):
         for c, (lo, hi) in enumerate(MASS_BINS):
             ax = axes[r, c]
@@ -490,7 +666,7 @@ def plot_cap_profiles(results):
                             lw=1.3, ms=5, capsize=3, label=f'{group} ($N={res["n"]:,}$)')
             ax.axhline(0, color='0.5', lw=0.6, ls='--')
             ax.set_xticks(CAP_RADII_ARCMIN)
-            ax.set_xlim(0.7, 6.3)
+            ax.set_xlim(CAP_RADII_ARCMIN.min() - 0.3, CAP_RADII_ARCMIN.max() + 0.3)
             ax.yaxis.set_major_locator(MaxNLocator(nbins=7))
             ax.tick_params(labelsize=14)
             if ax.get_legend_handles_labels()[0]:
@@ -503,7 +679,7 @@ def plot_cap_profiles(results):
                 ax.set_xlabel(CAP_X_LABEL, fontsize=17)
             if c == 0:
                 ax.set_ylabel(label + '\n' + CAP_Y_LABEL, fontsize=17)
-    _savefig(fig, 'summary_age_cap_profiles_2x3.pdf')
+    _savefig(fig, f'summary_age_cap_profiles_2x{len(MASS_BINS)}.pdf')
 
 
 def cov_to_correlation(cov):
@@ -517,8 +693,8 @@ def cov_to_correlation(cov):
 def plot_cap_correlations(results):
     # Show negative correlations too; undefined coefficients remain blank.
     for key, label, _ in AGE_DEFS:
-        fig, axes = plt.subplots(2, len(MASS_BINS), figsize=(14, 9),
-                                 sharex=True, sharey=True, layout='constrained')
+        fig, axes = plt.subplots(2, len(MASS_BINS), figsize=(max(6, 14 * len(MASS_BINS) / 3), 9),
+                                 sharex=True, sharey=True, squeeze=False, layout='constrained')
         cmap = plt.get_cmap('coolwarm').copy()
         cmap.set_bad('0.9')
         for r, group in enumerate(AGE_GROUPS):
@@ -546,20 +722,56 @@ def plot_cap_correlations(results):
         sm = plt.cm.ScalarMappable(norm=plt.Normalize(-1, 1), cmap=cmap)
         fig.colorbar(sm, ax=axes, shrink=0.85, label='Correlation')
         fig.suptitle(label + ' stellar age', fontsize=17)
-        _savefig(fig, f'summary_age_{key}_cap_correlation_2x3.pdf')
+        _savefig(fig, f'summary_age_{key}_cap_correlation_2x{len(MASS_BINS)}.pdf')
+
+
+def plot_mass_histograms(results):
+    """Compare the original and actual weighted mass fractions for each age split."""
+    for key, label, _ in AGE_DEFS:
+        fig, axes = plt.subplots(2, len(MASS_BINS),
+                                 figsize=(max(6, 5 * len(MASS_BINS)), 7),
+                                 sharex='col', squeeze=False, layout='constrained')
+        for c, (lo, hi) in enumerate(MASS_BINS):
+            for r, group in enumerate(AGE_GROUPS):
+                res = results[key][r][c]
+                if res is None:
+                    continue
+                color = ['#5b7fa6', '#771704'][r]
+                edges = res['mass_edges']
+                axes[0, c].stairs(res['mass_counts'] / res['n'], edges,
+                                  color=color, lw=1.5, label=group)
+                axes[1, c].stairs(res['mass_fractions'], edges,
+                                  color=color, lw=1.5, ls='-' if r == 0 else '--', label=group)
+            axes[0, c].set_title(_mass_bin_label(lo, hi))
+            axes[0, c].set_ylabel('Original fraction')
+            axes[1, c].set_ylabel('Stack weight fraction')
+            axes[1, c].set_xlabel(r'$\log_{10}(M_\ast/M_\odot)$')
+            if USE_MASS_WEIGHTING:
+                axes[1, c].axhline(1 / MASS_WEIGHT_N_BINS, color='0.5', ls=':', lw=1)
+            for ax in axes[:, c]:
+                ax.set_xlim(lo, hi)
+                ax.set_ylim(bottom=0)
+                if ax.get_legend_handles_labels()[0]:
+                    ax.legend(loc='best')
+        fig.suptitle(label + ' stellar age')
+        _savefig(fig, f'summary_age_{key}_mass_histograms.pdf')
 
 
 def export_cap_results(results):
     """Save the numerical profiles, covariances and actual galaxy membership."""
     out = {'radii_arcmin': CAP_RADII_ARCMIN, 'mass_bins': np.array(MASS_BINS),
-           'n_boot': N_BOOT, 'seed': SEED, 'cap_unit': 'y arcmin^2'}
+           'n_boot': N_BOOT, 'seed': SEED, 'cap_unit': 'y arcmin^2',
+           'use_mass_weighting': USE_MASS_WEIGHTING,
+           'mass_weight_n_bins': MASS_WEIGHT_N_BINS}
     for key, panels in results.items():
         for r, group in enumerate(AGE_GROUPS):
             for c, res in enumerate(panels[r]):
                 if res is None:
                     continue
                 prefix = f'{key}_{group.lower()}_bin{c+1}'
-                for field in ['mean', 'std', 'cov', 'n', 'fits_idx', 'median_age_yr']:
+                for field in ['mean', 'std', 'cov', 'n', 'fits_idx', 'median_age_yr',
+                              'weights', 'log10_stellar_mass', 'mass_edges', 'mass_counts',
+                              'mass_fractions', 'n_eff']:
                     out[f'{prefix}_{field}'] = res[field]
     path = os.path.join(SUMMARY_DIR, 'stellar_age_cap_results.npz')
     np.savez_compressed(path, **out)
@@ -567,6 +779,12 @@ def export_cap_results(results):
 
 
 def main():
+    if MASS_WEIGHT_N_BINS < 1:
+        raise ValueError('MASS_WEIGHT_N_BINS must be >= 1')
+    if (CAP_RADII_ARCMIN.ndim != 1 or len(CAP_RADII_ARCMIN) != CAP_N_AP
+            or CAP_N_AP < 1 or not np.all(np.isfinite(CAP_RADII_ARCMIN))
+            or np.any(np.diff(CAP_RADII_ARCMIN) <= 0)):
+        raise ValueError('CAP radii must be finite, strictly increasing and match CAP_N_AP')
     if N_BOOT < 2:
         raise ValueError('N_BOOT must be >= 2 for bootstrap covariance')
     if not 0 <= CAP_INNER_CUT_ARCMIN < CAP_RADII_ARCMIN.min():
@@ -575,26 +793,28 @@ def main():
         raise ValueError('CAP outer radius must fit within stamp')
     os.makedirs(SUMMARY_DIR, exist_ok=True)
     print('STELLAR AGE UNORIENTED STACKING')
-    ra, dec, logm, z, is_galaxy, age_light, age_mass, units = load_firefly(FIREFLY_PATH)
+    print(f'Mass weighting: {USE_MASS_WEIGHTING}; sub-bins: {MASS_WEIGHT_N_BINS}')
+    ra, dec, logm, z, is_galaxy, age_light, age_mass, units, ebv = load_firefly(FIREFLY_PATH)
     comptony = enmap.read_map(TSZ_MAP_PATH)
-    mask = build_selection(ra, dec, logm, z, is_galaxy, comptony)
+    mask = build_selection(ra, dec, logm, z, is_galaxy, comptony, ebv)
     fits_idx = np.flatnonzero(mask)
     if len(fits_idx) == 0:
         raise RuntimeError('No galaxies pass the selection cuts')
     # No age histogram range cut: all valid positive ages enter the rank split.
     ages = {'lightW': age_to_years(age_light[mask], units[0], AGE_LIGHT_FIELD),
             'massW': age_to_years(age_mass[mask], units[1], AGE_MASS_FIELD)}
-    cache_path = extract_to_cache(comptony, ra[mask], dec[mask], fits_idx)
+    cache_path, rows = extract_to_cache(comptony, ra[mask], dec[mask], fits_idx)
     del comptony
     with h5py.File(cache_path, 'r') as h5f:
-        if not np.any(h5f['status'][:] == 1):
+        if not np.any(h5f['status'][:][rows] == 1):
             raise RuntimeError('No valid thumbnails extracted')
-        results = analyze_samples(h5f, logm[mask], ages)
+        results = analyze_samples(h5f, logm[mask], ages, rows)
         pixscale = h5f.attrs['pixscale_arcmin']
+    export_cap_results(results)
     plot_stack_maps(results, pixscale)
     plot_cap_profiles(results)
     plot_cap_correlations(results)
-    export_cap_results(results)
+    plot_mass_histograms(results)
 
 
 if __name__ == '__main__':
