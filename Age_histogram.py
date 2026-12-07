@@ -30,7 +30,7 @@ plt.rcParams.update({
 # Configuration
 
 FIREFLY_PATH = '/Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/sdss_firefly-26.fits'
-TSZ_MAP_PATH = '/Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/act-planck_dr6.02_nilc_ComptonY_deproj_cib_1.2_24.0.fits'
+TSZ_MAP_PATH = '/Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/act-planck_dr6.02_nilc_ComptonY_deproj_cib_cibdBeta_1.2_24.0.fits'
 FIRST_PATH = '/Users/jerrywang/Documents/Battaglia_research/Project1/Catalogs/first_14dec17.fits'
 
 FIREFLY_CLASS_FIELD = 'CLASS'
@@ -44,9 +44,7 @@ Z_MAX = 0.6
 
 EXCLUDE_RADIO = True
 FIRST_MATCH_ARCSEC = 60.0
-SAFETY = 1
 
-USE_MAP_CUT = True
 STAMP_RADIUS_ARCMIN = 15.0
 
 AGE_LIGHT_FIELD = 'Chabrier_MILES_age_lightW'
@@ -60,10 +58,10 @@ AGE_INPUT_UNIT = 'auto'
 AGE_MIN = 1e9
 AGE_MAX = 2e10
 HIST_N_BINS = 30
-MASS_HIST_N_BINS = 30
-EBV_HIST_N_BINS = 30
+MASS_HIST_N_BINS = 20
+EBV_HIST_N_BINS = 20
 EBV_MIN = 0.0
-EBV_MAX = 0.7
+EBV_MAX = 0.8
 LIGHT_COLOR = '#5b7fa6'
 MASS_COLOR = '#771704'
 
@@ -76,7 +74,7 @@ HIST_LINEWIDTH = 1.8
 HIST_MEDIAN_LINEWIDTH = 1.8
 HIST_MEDIAN_LABEL_SIZE = 14
 
-SUMMARY_DIR = './run_output'
+SUMMARY_DIR = './histograms'
 SAVEFIG_DPI = 220
 
 MASS_BIN_LABEL_TEMPLATE = r'${mass_lo:.1f} < \log_{{10}}\!\left(\frac{{M_\ast}}{{M_\odot}}\right) \leq {mass_hi:.1f}$'
@@ -133,7 +131,7 @@ def full_stamp_inside_map(ra_deg, dec_deg, emap, radius_arcmin):
     return keep
 
 
-def crossmatch_to_first(ra, dec, first_path, match_arcsec, safety=1):
+def crossmatch_to_first(ra, dec, first_path, match_arcsec):
     """Preserve the original FIRST matching and galaxy-class selection."""
     with fits.open(first_path, memmap=True) as hdu:
         f = hdu[1].data
@@ -149,7 +147,7 @@ def crossmatch_to_first(ra, dec, first_path, match_arcsec, safety=1):
     pos2 = np.deg2rad(np.column_stack([ra_first, dec_first]))
     tree1 = spatial.KDTree(pos1)
     tree2 = spatial.KDTree(pos2)
-    groups = tree1.query_ball_tree(tree2, tol * safety)
+    groups = tree1.query_ball_tree(tree2, tol)
     has_radio = np.zeros(len(ra), dtype=bool)
     for gi, group in enumerate(groups):
         if len(group) == 0:
@@ -184,11 +182,11 @@ def build_selection(ra, dec, logm, z, is_galaxy):
     if EXCLUDE_RADIO and np.any(mask):
         indices = np.flatnonzero(mask)
         has_radio = crossmatch_to_first(ra[indices], dec[indices], FIRST_PATH,
-                                        FIRST_MATCH_ARCSEC, SAFETY)
+                                        FIRST_MATCH_ARCSEC)
         mask[indices[has_radio]] = False
         print_selection('FIRST radio exclusion', mask, logm)
 
-    if USE_MAP_CUT and np.any(mask):
+    if np.any(mask):
         comptony = enmap.read_map(TSZ_MAP_PATH)
         indices = np.flatnonzero(mask)
         inside = full_stamp_inside_map(ra[indices], dec[indices], comptony,
@@ -333,6 +331,24 @@ def build_age_subsamples(logm, mask, age_light, age_mass):
     return subsamples
 
 
+def print_median_stellar_ages(age_light, age_mass, subsamples):
+    """Print the median age of each existing young/old subsample in Gyr."""
+    print('\nMedian stellar ages [Gyr]')
+    print(f'{"Age definition":<22s} {"Mass bin":>13s} '
+          f'{"N young":>10s} {"Young":>10s} {"N old":>10s} {"Old":>10s}')
+    print('-' * 80)
+    for r, (age, label) in enumerate([(age_light, 'Light-weighted'),
+                                      (age_mass, 'Mass-weighted')]):
+        for c, (mass_lo, mass_hi) in enumerate(MASS_BINS):
+            young, old = subsamples[r, c]
+            median_young = np.median(age[young]) / 1e9 if len(young) else np.nan
+            median_old = np.median(age[old]) / 1e9 if len(old) else np.nan
+            mass_bin = f'({mass_lo:.1f}, {mass_hi:.1f}]'
+            print(f'{label:<22s} {mass_bin:>13s} '
+                  f'{len(young):>10,d} {median_young:>10.3f} '
+                  f'{len(old):>10,d} {median_old:>10.3f}')
+
+
 def plot_subsample_histograms(values, subsamples, quantity):
     """Compare young and old populations without changing their membership."""
     if quantity == 'mass':
@@ -417,6 +433,7 @@ def main():
     age_mass = age_to_years(np.where(mask, age_mass, np.nan), age_units[1], AGE_MASS_FIELD)
     plot_age_histograms(logm, mask, age_light, age_mass)
     subsamples = build_age_subsamples(logm, mask, age_light, age_mass)
+    print_median_stellar_ages(age_light, age_mass, subsamples)
     plot_subsample_histograms(logm, subsamples, 'mass')
     plot_subsample_histograms(ebv, subsamples, 'ebv')
 
